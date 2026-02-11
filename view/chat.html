@@ -1,0 +1,302 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <title>Chat App</title>
+    <script src="/socket.io/socket.io.js"></script>
+</head>
+<body>
+
+<h1>Chat App</h1>
+
+<p>Hello, <span id="user"></span></p>
+
+<select id="roomSelect">
+    <option value="devops">DevOps</option>
+    <option value="cloud">Cloud</option>
+    <option value="sports">Sports</option>
+</select>
+
+<button onclick="joinRoom()">Join Room</button>
+<button onclick="leaveRoom()">Leave Room</button>
+
+<hr>
+
+<div id="chatBox" style="height:300px; border:1px solid black; overflow:auto;"></div>
+
+<input type="text" id="messageInput" placeholder="Type a message">
+<button onclick="sendMessage()">Send</button>
+
+<hr>
+
+<h3>Private Chat</h3>
+<div style="display:flex; gap:16px; align-items:flex-start;">
+    <div style="min-width:180px;">
+        <strong>Online Users</strong>
+        <ul id="onlineUsers" style="list-style:none; padding-left:0; margin-top:8px;"></ul>
+    </div>
+
+    <div style="flex:1;">
+        <p id="privateChatTitle">Select an online user to start private chat</p>
+        <div id="privateChatBox" style="height:220px; border:1px solid black; overflow:auto; padding:6px;"></div>
+        <div style="margin-top:8px;">
+            <input type="text" id="privateMessageInput" placeholder="Type a private message">
+            <button onclick="sendPrivateMessage()">Send Private</button>
+        </div>
+    </div>
+</div>
+
+<br><br>
+<button onclick="logout()">Logout</button>
+
+<script>
+const socket = io({ autoConnect: false });
+const username = localStorage.getItem("chatUser");
+document.getElementById("user").innerText = username;
+
+const ROOM_STORAGE_KEY = "chatCurrentRoom";
+const chatBox = document.getElementById("chatBox");
+const messageInput = document.getElementById("messageInput");
+const onlineUsersList = document.getElementById("onlineUsers");
+const privateChatTitle = document.getElementById("privateChatTitle");
+const privateChatBox = document.getElementById("privateChatBox");
+const privateMessageInput = document.getElementById("privateMessageInput");
+let currentRoom = null;
+let selectedPrivateUser = null;
+let isHydratingHistory = false;
+let queuedLiveMessages = [];
+const renderedMessageKeys = new Set();
+const renderedPrivateMessageKeys = new Set();
+let typingTimeout = null;
+
+const typingIndicator = document.createElement("p");
+typingIndicator.id = "typingIndicator";
+typingIndicator.style.margin = "8px 0";
+typingIndicator.style.color = "#555";
+typingIndicator.style.fontStyle = "italic";
+chatBox.insertAdjacentElement("afterend", typingIndicator);
+
+function getMessageKey(msg) {
+    if (msg && msg.id) return `id:${msg.id}`;
+    const u = msg && msg.username ? msg.username : "";
+    const r = msg && msg.room ? msg.room : "";
+    const m = msg && msg.message ? msg.message : "";
+    const d = msg && msg.date_sent ? new Date(msg.date_sent).toISOString() : "";
+    return `f:${u}|${r}|${m}|${d}`;
+}
+
+function appendMessage(msg) {
+    const key = getMessageKey(msg);
+    if (renderedMessageKeys.has(key)) return;
+    renderedMessageKeys.add(key);
+
+    const p = document.createElement("p");
+    const strong = document.createElement("strong");
+    strong.textContent = `${msg.username}:`;
+    p.appendChild(strong);
+    p.append(` ${msg.message}`);
+    chatBox.appendChild(p);
+    chatBox.scrollTop = chatBox.scrollHeight;
+}
+
+function getPrivateMessageKey(msg) {
+    if (msg && msg.id) return `id:${msg.id}`;
+    const from = msg && msg.from_user ? msg.from_user : "";
+    const to = msg && msg.to_user ? msg.to_user : "";
+    const m = msg && msg.message ? msg.message : "";
+    const d = msg && msg.date_sent ? new Date(msg.date_sent).toISOString() : "";
+    return `f:${from}|${to}|${m}|${d}`;
+}
+
+function appendPrivateMessage(msg) {
+    const key = getPrivateMessageKey(msg);
+    if (renderedPrivateMessageKeys.has(key)) return;
+    renderedPrivateMessageKeys.add(key);
+
+    const p = document.createElement("p");
+    const label = msg.from_user === username ? "You" : msg.from_user;
+    const strong = document.createElement("strong");
+    strong.textContent = `${label}:`;
+    p.appendChild(strong);
+    p.append(` ${msg.message}`);
+    privateChatBox.appendChild(p);
+    privateChatBox.scrollTop = privateChatBox.scrollHeight;
+}
+
+function setPrivateUser(user) {
+    selectedPrivateUser = user;
+    privateChatTitle.textContent = `Private chat with ${user}`;
+    privateChatBox.innerHTML = "";
+    renderedPrivateMessageKeys.clear();
+    socket.emit("getPrivateHistory", { username, with_user: user });
+}
+
+function renderOnlineUsers(users) {
+    onlineUsersList.innerHTML = "";
+    const filteredUsers = (Array.isArray(users) ? users : []).filter((u) => u !== username);
+
+    filteredUsers.forEach((user) => {
+        const li = document.createElement("li");
+        li.style.marginBottom = "6px";
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.textContent = user;
+        btn.style.width = "100%";
+        btn.onclick = () => setPrivateUser(user);
+        li.appendChild(btn);
+        onlineUsersList.appendChild(li);
+    });
+}
+
+function joinRoom() {
+    const room = document.getElementById("roomSelect").value;
+    if (!room) return;
+
+    currentRoom = room;
+    localStorage.setItem(ROOM_STORAGE_KEY, room);
+    typingIndicator.textContent = "";
+    isHydratingHistory = true;
+    queuedLiveMessages = [];
+    socket.emit("joinRoom", room);
+}
+
+function leaveRoom() {
+    if (currentRoom) {
+        socket.emit("leaveRoom", currentRoom);
+        localStorage.removeItem(ROOM_STORAGE_KEY);
+        currentRoom = null;
+        isHydratingHistory = false;
+        queuedLiveMessages = [];
+        renderedMessageKeys.clear();
+        chatBox.innerHTML = "";
+        typingIndicator.textContent = "";
+    }
+}
+
+function sendMessage() {
+    const message = messageInput.value;
+
+    if (!currentRoom) {
+        alert("Join a room first!");
+        return;
+    }
+
+    socket.emit("sendMessage", {
+        room: currentRoom,
+        username: username,
+        message: message
+    });
+
+    messageInput.value = "";
+}
+
+function sendPrivateMessage() {
+    const message = privateMessageInput.value.trim();
+    if (!selectedPrivateUser) {
+        alert("Select an online user for private chat.");
+        return;
+    }
+    if (!message) return;
+
+    socket.emit("privateMessage", {
+        from_user: username,
+        to_user: selectedPrivateUser,
+        message
+    });
+
+    privateMessageInput.value = "";
+}
+
+socket.on("receiveMessage", (data) => {
+    if (!data || data.room !== currentRoom) return;
+    if (isHydratingHistory) {
+        queuedLiveMessages.push(data);
+        return;
+    }
+    appendMessage(data);
+});
+
+socket.on("previousMessages", (messages) => {
+    chatBox.innerHTML = "";
+    renderedMessageKeys.clear();
+    typingIndicator.textContent = "";
+
+    const list = Array.isArray(messages) ? messages : [];
+    list.forEach((msg) => {
+        if (msg.room === currentRoom) appendMessage(msg);
+    });
+
+    queuedLiveMessages.forEach((msg) => {
+        if (msg.room === currentRoom) appendMessage(msg);
+    });
+    queuedLiveMessages = [];
+    isHydratingHistory = false;
+});
+
+messageInput.addEventListener("input", () => {
+    if (!currentRoom || !username) return;
+    socket.emit("typing", { room: currentRoom, username });
+});
+
+socket.on("userTyping", (data) => {
+    if (!data || data.room !== currentRoom) return;
+    if (data.username === username) return;
+
+    typingIndicator.textContent = `${data.username} is typing...`;
+
+    if (typingTimeout) clearTimeout(typingTimeout);
+    typingTimeout = setTimeout(() => {
+        typingIndicator.textContent = "";
+    }, 2000);
+});
+
+socket.on("onlineUsers", (users) => {
+    renderOnlineUsers(users);
+});
+
+socket.on("privateHistory", (data) => {
+    if (!data || data.with_user !== selectedPrivateUser) return;
+
+    privateChatBox.innerHTML = "";
+    renderedPrivateMessageKeys.clear();
+
+    const list = Array.isArray(data.messages) ? data.messages : [];
+    list.forEach((msg) => appendPrivateMessage(msg));
+});
+
+socket.on("privateMessage", (data) => {
+    if (!data) return;
+
+    const isCurrentConversation =
+        selectedPrivateUser &&
+        ((data.from_user === selectedPrivateUser && data.to_user === username) ||
+            (data.from_user === username && data.to_user === selectedPrivateUser));
+
+    if (isCurrentConversation) {
+        appendPrivateMessage(data);
+    }
+});
+
+function logout() {
+    localStorage.removeItem(ROOM_STORAGE_KEY);
+    localStorage.removeItem("chatUser");
+    window.location.href = "/login.html";
+}
+
+socket.on("connect", () => {
+    if (username) {
+        socket.emit("registerUser", username);
+    }
+
+    const savedRoom = localStorage.getItem(ROOM_STORAGE_KEY);
+    if (!savedRoom) return;
+
+    const roomSelect = document.getElementById("roomSelect");
+    roomSelect.value = savedRoom;
+    joinRoom();
+});
+
+socket.connect();
+</script>
+
+</body>
+</html>
